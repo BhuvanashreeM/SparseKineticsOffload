@@ -1,22 +1,6 @@
 """
-Generate predictions on the AIME24 dataset with a Qwen-8B model and save results as JSONL.
-
-Dependencies:
-- vllm, transformers, torch
-
-Install (example):
-  pip install vllm transformers torch
-
-Usage (example):
-  python scripts/generate_aime24_qwen8b.py \
-    --input aime24/dense/aime24_qwen3-8b_dense.jsonl \
-    --output results/aime24_qwen8b_outputs.jsonl \
-    --model Qwen/Qwen3-8B \
-    --max-tokens 256
-
-The script will try to extract a prompt from common keys in each JSON object
-("prompt", "question", "input", "instruction", "context"). If none are
-found the example is skipped.
+Generate predictions on the AIME24 dataset with a Qwen-8B/Qwen-14B model and save results as JSONL.
+Supports Batch Processing to test Memory Offloading.
 """
 import argparse
 import json
@@ -25,7 +9,7 @@ import os
 import time
 import re
 from dataclasses import dataclass, asdict
-from typing import Dict
+from typing import Dict, List
 from vllm import LLM, SamplingParams
 from vllm.config import KVTransferConfig
 
@@ -52,7 +36,7 @@ def apply_chat_template(example, tokenizer, template):
     return example
 
 
-# LMCache logging capture (copied/adapted from scripts/fit_I_cpu.py)
+# LMCache logging capture
 @dataclass
 class LMCacheEvent:
     size_gb: float
@@ -142,19 +126,22 @@ def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(description="Generate AIME24 predictions with Qwen-8B (vLLM).")
     p.add_argument("--input", type=str, required=True, help="Path to input JSONL with AIME24 examples.")
     p.add_argument("--output", type=str, required=True, help="Path to write output JSONL results.")
-    p.add_argument("--model", type=str, default="Qwen/Qwen3-8B", help="Model name/path for vLLM (default Qwen/Qwen3-8B).")
-    # Remove user-facing max-tokens; we derive dynamic budget from max_model_len - prefix_length
-    p.add_argument("--temperature", type=float, default=0.2, help="Sampling temperature (0 for greedy).")
+    p.add_argument("--model", type=str, default="Qwen/Qwen3-8B", help="Model name/path for vLLM.")
+    
+    # NEW ARGUMENT FOR BATCHING
+    p.add_argument("--batch-size", type=int, default=1, help="Number of prompts to process in parallel.")
+
+    p.add_argument("--temperature", type=float, default=0.2, help="Sampling temperature.")
     p.add_argument("--top-p", type=float, default=1.0, help="Top-p sampling.")
-    p.add_argument("--top-k", type=int, default=0, help="Top-k sampling (0 = disabled).")
-    p.add_argument("--repetition-penalty", type=float, default=1.05, help="Repetition penalty (>1 discourages repeats).")
-    p.add_argument("--greedy", action="store_true", help="Force greedy decoding (temperature=0, top_k=1).")
+    p.add_argument("--top-k", type=int, default=0, help="Top-k sampling.")
+    p.add_argument("--repetition-penalty", type=float, default=1.05, help="Repetition penalty.")
+    p.add_argument("--greedy", action="store_true", help="Force greedy decoding.")
     p.add_argument("--max-model-len", type=int, default=16384, help="Model context window for vLLM.")
-    p.add_argument("--limit", type=int, default=0, help="If >0, only process this many examples (for testing).")
-    p.add_argument("--enable-lmcache", action="store_true", help="Enable LMCache CPU offload via vLLM kv_transfer_config")
-    p.add_argument("--cpu-budget-gb", type=float, default=1.0, help="LMCache CPU budget in GB (LMCACHE_MAX_LOCAL_CPU_SIZE)")
-    p.add_argument("--kv-chunk-size", type=int, default=256, help="LMCache chunk size (LMCACHE_CHUNK_SIZE)")
-    p.add_argument("--gpu-memory-utilization", type=float, default=0.90, help="Desired GPU memory utilization (0-1) passed to vLLM")
+    p.add_argument("--limit", type=int, default=0, help="If >0, only process this many examples.")
+    p.add_argument("--enable-lmcache", action="store_true", help="Enable LMCache CPU offload.")
+    p.add_argument("--cpu-budget-gb", type=float, default=1.0, help="LMCache CPU budget in GB.")
+    p.add_argument("--kv-chunk-size", type=int, default=256, help="LMCache chunk size.")
+    p.add_argument("--gpu-memory-utilization", type=float, default=0.90, help="GPU memory utilization (0-1).")
     return p.parse_args()
 
 
@@ -173,8 +160,6 @@ def main() -> None:
     kv_cfg = None
     if getattr(args, "enable_lmcache", False):
         logging.info("Enabling LMCache offload: cpu_budget_gb=%s, kv_chunk_size=%s", args.cpu_budget_gb, args.kv_chunk_size)
-        # Let vLLM runs single-process so our logging handler
-        # can capture LMCache logs within the same Python process.
         os.environ["VLLM_ENABLE_V1_MULTIPROCESSING"] = "0"
         os.environ["LMCACHE_LOCAL_CPU"] = "True"
         os.environ["LMCACHE_MAX_LOCAL_CPU_SIZE"] = str(args.cpu_budget_gb)
@@ -207,38 +192,74 @@ def main() -> None:
             base_kwargs["repetition_penalty"] = args.repetition_penalty
 
     overall_start = time.perf_counter()
-    with open(args.input, "r") as fin, open(args.output, "w") as fout:
-        fout.write("{}\n")
-        processed_count = 0
-        for idx, line in enumerate(fin):
-            if args.limit and processed_count >= args.limit:
-                break
-            obj = json.loads(line)
-            prompt_body = extract_prompt(obj)
-            query = MATH_QUERY_TEMPLATE.replace("{Question}", prompt_body).replace("{Response}", "")
+    
+    # --- UPDATED BATCH PROCESSING LOOP ---
+    
+    # 1. Read all lines first
+    with open(args.input, "r") as fin:
+        lines = fin.readlines()
 
-            prefix_chat = [{"role": "user", "content": query}]
-            prefix_length = len(tokenizer.apply_chat_template(prefix_chat, tokenize=True, add_generation_prompt=True))
-            remaining_cap = args.max_model_len - prefix_length
-            if remaining_cap <= 0:
-                skip_rec = {
-                    "model": args.model,
+    if args.limit > 0:
+        lines = lines[:args.limit]
+
+    total_examples = len(lines)
+    processed_count = 0
+
+    with open(args.output, "w") as fout:
+        # Process in chunks of args.batch_size
+        for i in range(0, total_examples, args.batch_size):
+            chunk_lines = lines[i : i + args.batch_size]
+            
+            batch_prompts = []
+            batch_metadata = [] 
+            
+            # Prepare batch
+            for line in chunk_lines:
+                try:
+                    obj = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                    
+                prompt_body = extract_prompt(obj)
+                if not prompt_body: continue
+
+                query = MATH_QUERY_TEMPLATE.replace("{Question}", prompt_body).replace("{Response}", "")
+                
+                prefix_chat = [{"role": "user", "content": query}]
+                prefix_length = len(tokenizer.apply_chat_template(prefix_chat, tokenize=True, add_generation_prompt=True))
+                
+                # Simple check for context limit
+                if prefix_length >= args.max_model_len:
+                    skip_rec = {
+                        "model": args.model, "query": query, "skip_reason": "prefix_exceeds_context",
+                        "prefix_length": prefix_length
+                    }
+                    fout.write(json.dumps(skip_rec) + "\n")
+                    continue
+
+                batch_prompts.append(query)
+                batch_metadata.append({
+                    "obj": obj,
                     "query": query,
-                    "skip_reason": "prefix_exceeds_available_context",
-                    "prefix_length": prefix_length,
-                    "max_model_len": args.max_model_len,
-                }
-                fout.write(json.dumps(skip_rec) + "\n")
+                    "prefix_length": prefix_length
+                })
+
+            if not batch_prompts:
                 continue
 
-            dynamic_max_tokens = remaining_cap
-            sampling = SamplingParams(max_tokens=dynamic_max_tokens, **base_kwargs)
+            # Set sampling parameters for the batch
+            # We use max_model_len to allow vLLM to manage the remaining capacity dynamically
+            sampling = SamplingParams(max_tokens=args.max_model_len, **base_kwargs)
+
             if getattr(args, "enable_lmcache", False):
                 reset_lmcache_counters_request()
+
+            # GENERATE BATCH
             t0 = time.perf_counter()
-            outputs = llm.generate([query], sampling)
+            outputs = llm.generate(batch_prompts, sampling)
             t1 = time.perf_counter()
 
+            # Wait for logs if needed
             if getattr(args, "enable_lmcache", False):
                 stable_rounds = 0
                 last_events = lmcache_stats_request.num_events
@@ -249,62 +270,51 @@ def main() -> None:
                     else:
                         stable_rounds = 0
                         last_events = lmcache_stats_request.num_events
-                    if stable_rounds >= 2:
-                        break
+                    if stable_rounds >= 2: break
 
-            out = outputs[0]
-            text = out.outputs[0].text
-            try:
+            # Process outputs
+            for j, out in enumerate(outputs):
+                meta = batch_metadata[j]
+                text = out.outputs[0].text
                 gen_token_len = len(out.outputs[0].token_ids)
-            except Exception:
-                gen_token_len = None
-            choices = []
-            if "solution" in obj:
-                cleaned_sol = re.sub(r"\\boxed|\\begin\{.*?\}|\\end\{.*?\}", "", obj["solution"]).replace("$", "").strip().strip("{} ")
-                if cleaned_sol:
-                    choices = [cleaned_sol]
-            id_val = obj.get("id") if obj.get("id") is not None else idx
+                
+                choices = []
+                if "solution" in meta["obj"]:
+                    cleaned_sol = re.sub(r"\\boxed|\\begin\{.*?\}|\\end\{.*?\}", "", meta["obj"]["solution"]).replace("$", "").strip().strip("{} ")
+                    if cleaned_sol: choices = [cleaned_sol]
+                
+                id_val = meta["obj"].get("id")
 
-            rec = {
-                "model": args.model,
-                "query": query,
-                "prediction": [text],
-                "choices": choices,
-                "prefix_length": prefix_length,
-                "token_length": gen_token_len,
-                "id": id_val,
-                "latency_s": t1 - t0,
-                "dynamic_max_tokens": dynamic_max_tokens,
-                "max_model_len": args.max_model_len,
-            }
-            if getattr(args, "enable_lmcache", False):
-                req_gb = lmcache_stats_request.total_size_gb
-                req_cost = lmcache_stats_request.total_cost_ms
-                cumulative_gb = lmcache_stats.total_size_gb
-                cumulative_cost = lmcache_stats.total_cost_ms
-                rec["lmcache_offload_gb"] = req_gb
-                rec["lmcache_offload_cost_ms"] = req_cost
-                rec["lmcache_offload_ms_per_gb"] = (req_cost / req_gb) if req_gb > 0 else 0.0
-                rec["lmcache_offload_cumulative_gb"] = cumulative_gb
-                rec["lmcache_offload_cumulative_cost_ms"] = cumulative_cost
-                rec["lmcache_offload_cumulative_ms_per_gb"] = (cumulative_cost / cumulative_gb) if cumulative_gb > 0 else 0.0
-                rec["logged_offload_gb"] = cumulative_gb
-                rec["lmcache_source"] = "logged"
-            else:
-                rec["lmcache_offload_gb"] = None
-                rec["lmcache_offload_cost_ms"] = None
-                rec["lmcache_offload_ms_per_gb"] = None
-                rec["lmcache_offload_cumulative_gb"] = None
-                rec["lmcache_offload_cumulative_cost_ms"] = None
-                rec["lmcache_offload_cumulative_ms_per_gb"] = None
-                rec["logged_offload_gb"] = None
-                rec["lmcache_source"] = "none"
-            fout.write(json.dumps(rec) + "\n")
-            total += 1
-            processed_count += 1
+                rec = {
+                    "model": args.model,
+                    "query": meta["query"],
+                    "prediction": [text],
+                    "choices": choices,
+                    "prefix_length": meta["prefix_length"],
+                    "token_length": gen_token_len,
+                    "id": id_val,
+                    "latency_s": (t1 - t0), # Batch latency
+                    "batch_size": len(batch_prompts),
+                    "max_model_len": args.max_model_len,
+                }
+
+                if getattr(args, "enable_lmcache", False):
+                    # Note: LMCache stats are aggregated for the whole batch
+                    req_gb = lmcache_stats_request.total_size_gb
+                    req_cost = lmcache_stats_request.total_cost_ms
+                    rec["lmcache_offload_gb"] = req_gb
+                    rec["lmcache_offload_cost_ms"] = req_cost
+                    rec["lmcache_source"] = "logged_batch_aggregate"
+                else:
+                    rec["lmcache_offload_gb"] = None
+                
+                fout.write(json.dumps(rec) + "\n")
+                processed_count += 1
+            
+            logging.info(f"Batch processed. Total count: {processed_count}")
 
     dur = time.perf_counter() - overall_start
-    logging.info("Done. Wrote results to %s. Examples processed: %d. Time: %.2fs", args.output, total, dur)
+    logging.info("Done. Wrote results to %s. Examples processed: %d. Time: %.2fs", args.output, processed_count, dur)
 
 
 if __name__ == "__main__":

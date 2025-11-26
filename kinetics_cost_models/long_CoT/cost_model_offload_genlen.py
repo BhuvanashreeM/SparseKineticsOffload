@@ -80,7 +80,11 @@ def make_process_fn(model_name, gen_lens):
 if __name__ == "__main__":
     # E_flops = 562.5
     E_flops_A5000 = 289.3 # 222.2 FLOPS / 768 GB/s (theoretical)
-    E_flops_CPU = 22483 # 222.2 FLOPS / 9.903 GB/s (fit, to be validated)
+    # E_flops_CPU = 22483 # 222.2 FLOPS / 9.903 GB/s (fit, to be validated)
+
+    E_flops_A100 = 401.28 # 624 / 1.555 (theoretical)
+    E_flops_CPU = 19809.5 # 624 TFLOPS / 0.0315 TB/s = 19809.5
+
     task = sys.argv[1]
     sparse_arg = sys.argv[2]
     
@@ -100,7 +104,7 @@ if __name__ == "__main__":
     query_to_id = {}
     query_id  = 0
     
-    for model in ["Qwen3-8B"]:
+    for model in ["Qwen3-14B"]:
         config = AutoConfig.from_pretrained(f"Qwen/{model}")
         config = AutoConfig.from_pretrained(f"Qwen/{model}")
         tokenizer = AutoTokenizer.from_pretrained(f"Qwen/{model}")
@@ -170,7 +174,7 @@ if __name__ == "__main__":
                             num_attn_heads=num_attn_heads,
                             num_kv_heads=num_kv_heads,
                             head_dim=head_dim,
-                            E_flops_GPU=E_flops_A5000,
+                            E_flops_GPU=E_flops_A100,
                             E_flops_CPU=E_flops_CPU,
                             **kwargs
                         )

@@ -78,7 +78,8 @@ def make_process_fn(model_name, query_to_id, gen_lens):
 
 if __name__ == "__main__":
     E_flops_B200 = 562.5
-    E_flops = 289.3
+    # E_flops = 289.3
+    E_flops = 401.28  # For A100 (624 / 1.555)
     task = sys.argv[1]
     sparse_arg = sys.argv[2]
     
@@ -95,7 +96,7 @@ if __name__ == "__main__":
     query_to_id = {}
     query_id = 0
 
-    for model in ["Qwen3-8B"]:
+    for model in ["Qwen2.5-14B-Instruct"]:
         config = AutoConfig.from_pretrained(f"Qwen/{model}")
         tokenizer = AutoTokenizer.from_pretrained(f"Qwen/{model}")
         
